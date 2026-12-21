@@ -1,0 +1,20 @@
+[package]
+name = "sequin"
+version = "0.1.0"
+edition = "2021"
+description = "Implicit minimal, Willmore/biharmonic Dupin, and knotted magnetic scalar fields (inspired by Carlo H. Séquin)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/apetrock/sequin"
+homepage = "https://apetrock.github.io/#/libgaudi/sequin/dupin"
+readme = "README.md"
+keywords = ["knots", "implicit-surface", "seifert", "dupin", "geometry"]
+categories = ["mathematics", "graphics", "science"]
+
+[dependencies]
+arp = { git = "https://github.com/apetrock/arp" }
+calder = { git = "https://github.com/apetrock/calder" }
+albers = { git = "https://github.com/apetrock/albers" }
+
+[dev-dependencies]
+gabo = { git = "https://github.com/apetrock/gabo" }
+lipchitz = { git = "https://github.com/apetrock/lipchitz" }
