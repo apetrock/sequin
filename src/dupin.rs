@@ -5,9 +5,11 @@
 
 use albers::lie_sphere::{lie_point, Mat6, Vec6};
 use arp::{BvhTree, Vec3};
-use calder::hss::dense::LuFactor;
-use calder::hss::DenseMat;
+use calder::hss::HssConfig;
 use calder::kernel::{BvhPolicy, SourceHierarchy};
+use crate::biharmonic_solver::{
+    eval_bih_val_batch, solve_biharmonic_saddle, BiharmonicSolveStats, BiharmonicSolverMode,
+};
 use crate::curve::CurveComponents;
 
 use crate::kernels::{BiharmonicQuadrupoleKernel, ShepardQuadricKernel};
@@ -57,6 +59,7 @@ pub struct DupinFieldConfig {
     pub shepard_p: f64,
     pub bh_eps: f64,
     pub max_bih_sites: usize,
+    pub solver_mode: BiharmonicSolverMode,
     pub local_fit: LocalFitConfig,
     pub probes: ProbeConfig,
     pub willmore: WillmoreConfig,
@@ -71,6 +74,7 @@ impl Default for DupinFieldConfig {
             shepard_p: 3.0,
             bh_eps: 0.25,
             max_bih_sites: 0,
+            solver_mode: BiharmonicSolverMode::SampleBased,
             local_fit: LocalFitConfig::default(),
             probes: ProbeConfig::default(),
             willmore: WillmoreConfig::default(),
@@ -89,6 +93,7 @@ impl DupinFieldConfig {
             shepard_p: 3.0,
             bh_eps: 0.40,
             max_bih_sites: 0,
+            solver_mode: BiharmonicSolverMode::SampleBased,
             local_fit: LocalFitConfig {
                 shape: crate::local_fit::LocalFitShape::LieDipole,
                 grad_smooth_w: 0.80,
@@ -205,6 +210,7 @@ pub struct DupinField {
     pub bih_coeffs: Vec<f64>,
     pub bih_eps2: f64,
     pub tau_eff: f64,
+    pub solve_stats: BiharmonicSolveStats,
     shep_hier: SourceHierarchy<BvhTree<1>, QuadricMomentOp>,
     bih_hier: Option<SourceHierarchy<BvhTree<1>, BihMomentOp>>,
 }
@@ -252,6 +258,7 @@ impl DupinField {
             bih_coeffs: Vec::new(),
             bih_eps2: 1e-6,
             tau_eff: 0.0,
+            solve_stats: BiharmonicSolveStats::default(),
             shep_hier,
             bih_hier: None,
         };
@@ -264,15 +271,17 @@ impl DupinField {
             } else {
                 Vec::new()
             };
-            field.build_biharmonic(&lf, &fg, &rolling, cfg);
+            let bvh_opt = field.build_biharmonic(&lf, &fg, &rolling, cfg);
             if !field.bih_pts.is_empty() {
                 let m = field.bih_pts.len();
-                let adj: Vec<usize> = (0..m).collect();
-                let bvh = BvhTree::<1>::from_mesh_with_hasher(
-                    &field.bih_pts,
-                    &adj,
-                    &arp::UnitCubeHasher,
-                );
+                let bvh = bvh_opt.unwrap_or_else(|| {
+                    let adj: Vec<usize> = (0..m).collect();
+                    BvhTree::<1>::from_mesh_with_hasher(
+                        &field.bih_pts,
+                        &adj,
+                        &arp::UnitCubeHasher,
+                    )
+                });
                 let leaves: Vec<BihLeaf> = field
                     .bih_pts
                     .iter()
@@ -294,7 +303,7 @@ impl DupinField {
         fg: &FarfieldGeom,
         rolling: &[crate::probes::FarProbe],
         cfg: &DupinFieldConfig,
-    ) {
+    ) -> Option<BvhTree<1>> {
         let n = self.pts.len();
         let idx: Vec<usize> = if cfg.max_bih_sites > 0 && n > cfg.max_bih_sites {
             let step = n.div_ceil(cfg.max_bih_sites);
@@ -324,6 +333,13 @@ impl DupinField {
             eval_screened_bih_kernel(rho, tau).0
         };
 
+        let solver_bh_eps = if self.bh_eps > 0.0 {
+            self.bh_eps.clamp(0.08, 0.16)
+        } else {
+            0.0
+        };
+        let hss_cfg = HssConfig::default();
+
         if cfg.willmore.decoupled_slope {
             let n_h = hull_pts.len();
             let m_pts = 3 * n_c + n_h;
@@ -344,85 +360,138 @@ impl DupinField {
                 self.bih_pts[3 * n_c + r] = hp;
             }
 
+            let adj_full: Vec<usize> = (0..m_pts).collect();
+            let bvh_full = BvhTree::<1>::from_mesh_with_hasher(
+                &self.bih_pts,
+                &adj_full,
+                &arp::UnitCubeHasher,
+            );
+
             let m_red = 2 * n_c + n_h;
-            let n_sys = m_red + 4;
             let inv_r = 1.0 / r_rms.max(1e-4);
             let reg_slope_base = (1e-9 * inv_r).max(1e-11);
             let comp_slope = cfg.willmore.slope_compliance.max(0.0) * inv_r;
+            let eps_off = 1e-6 * r_rms.max(1e-4);
 
-            let mut a = DenseMat::zeros(n_sys, n_sys);
-            let mut rhs = vec![0.0; n_sys];
-            for i in 0..n_c {
-                let p0i = self.bih_pts[i];
-                let ppi = self.bih_pts[n_c + i];
-                let pmi = self.bih_pts[2 * n_c + i];
-                for j in i..n_c {
-                    let p0j = self.bih_pts[j];
-                    let ppj = self.bih_pts[n_c + j];
-                    let pmj = self.bih_pts[2 * n_c + j];
+            let mut dof_pos = vec![Vec3::ZERO; m_red];
+            let mut p_mat = vec![[0.0; 4]; m_red];
+            let mut rhs = vec![0.0; m_red];
+            let mut reg_red = vec![0.0; m_red];
+            for s in 0..n_c {
+                let p0 = self.bih_pts[s];
+                dof_pos[s] = p0;
+                p_mat[s] = [1.0, p0[0], p0[1], p0[2]];
+                rhs[s] = 0.0;
+                reg_red[s] = reg_base + comp_curve;
 
-                    let k00 = eval_k(p0i, p0j);
-                    a.set(i, j, k00);
-                    a.set(j, i, k00);
-
-                    let k0d = eta[j] * (eval_k(p0i, ppj) - eval_k(p0i, pmj));
-                    a.set(i, n_c + j, k0d);
-                    a.set(n_c + j, i, k0d);
-                    if i != j {
-                        let kd0 = eta[i] * (eval_k(ppi, p0j) - eval_k(pmi, p0j));
-                        a.set(n_c + i, j, kd0);
-                        a.set(j, n_c + i, kd0);
-                    }
-
-                    let kdd = eta[i]
-                        * eta[j]
-                        * (eval_k(ppi, ppj) - eval_k(ppi, pmj) - eval_k(pmi, ppj)
-                            + eval_k(pmi, pmj));
-                    a.set(n_c + i, n_c + j, kdd);
-                    a.set(n_c + j, n_c + i, kdd);
-                }
-                for (r, &hr) in hull_pts.iter().enumerate() {
-                    let hc = 2 * n_c + r;
-                    let k0h = eval_k(p0i, hr);
-                    a.set(i, hc, k0h);
-                    a.set(hc, i, k0h);
-                    let kdh = eta[i] * (eval_k(ppi, hr) - eval_k(pmi, hr));
-                    a.set(n_c + i, hc, kdh);
-                    a.set(hc, n_c + i, kdh);
-                }
-                a.set(i, m_red, 1.0);
-                a.set(m_red, i, 1.0);
-                for d in 0..3 {
-                    a.set(i, m_red + 1 + d, p0i[d]);
-                    a.set(m_red + 1 + d, i, p0i[d]);
-                    a.set(n_c + i, m_red + 1 + d, n_site[i][d]);
-                    a.set(m_red + 1 + d, n_c + i, n_site[i][d]);
-                }
-                a.add_at(i, i, reg_base + comp_curve);
-                a.add_at(n_c + i, n_c + i, reg_slope_base + comp_slope);
-                rhs[i] = 0.0;
-                rhs[n_c + i] = -1.0;
+                dof_pos[n_c + s] = p0 + n_site[s] * eps_off;
+                p_mat[n_c + s] = [0.0, n_site[s][0], n_site[s][1], n_site[s][2]];
+                rhs[n_c + s] = -1.0;
+                reg_red[n_c + s] = reg_slope_base + comp_slope;
             }
             for r in 0..n_h {
                 let hr = hull_pts[r];
                 let hc = 2 * n_c + r;
-                for q in r..n_h {
-                    let khh = eval_k(hr, hull_pts[q]);
-                    a.set(hc, 2 * n_c + q, khh);
-                    a.set(2 * n_c + q, hc, khh);
-                }
-                a.set(hc, m_red, 1.0);
-                a.set(m_red, hc, 1.0);
-                for d in 0..3 {
-                    a.set(hc, m_red + 1 + d, hr[d]);
-                    a.set(m_red + 1 + d, hc, hr[d]);
-                }
-                a.add_at(hc, hc, hull_reg[r]);
+                dof_pos[hc] = hr;
+                p_mat[hc] = [1.0, hr[0], hr[1], hr[2]];
                 rhs[hc] = hull_vals[r];
+                reg_red[hc] = hull_reg[r];
             }
 
-            let lu = LuFactor::factor(&a);
-            let u_sol = lu.solve(&rhs);
+            let bih_pts_ref = &self.bih_pts;
+            let kernel = |i: usize, j: usize| -> f64 {
+                let base = if i < n_c {
+                    let p0i = bih_pts_ref[i];
+                    if j < n_c {
+                        eval_k(p0i, bih_pts_ref[j])
+                    } else if j < 2 * n_c {
+                        let sj = j - n_c;
+                        eta[sj]
+                            * (eval_k(p0i, bih_pts_ref[n_c + sj])
+                                - eval_k(p0i, bih_pts_ref[2 * n_c + sj]))
+                    } else {
+                        eval_k(p0i, bih_pts_ref[3 * n_c + (j - 2 * n_c)])
+                    }
+                } else if i < 2 * n_c {
+                    let si = i - n_c;
+                    let ppi = bih_pts_ref[n_c + si];
+                    let pmi = bih_pts_ref[2 * n_c + si];
+                    if j < n_c {
+                        eta[si] * (eval_k(ppi, bih_pts_ref[j]) - eval_k(pmi, bih_pts_ref[j]))
+                    } else if j < 2 * n_c {
+                        let sj = j - n_c;
+                        let ppj = bih_pts_ref[n_c + sj];
+                        let pmj = bih_pts_ref[2 * n_c + sj];
+                        eta[si]
+                            * eta[sj]
+                            * (eval_k(ppi, ppj) - eval_k(ppi, pmj) - eval_k(pmi, ppj)
+                                + eval_k(pmi, pmj))
+                    } else {
+                        let hr = bih_pts_ref[3 * n_c + (j - 2 * n_c)];
+                        eta[si] * (eval_k(ppi, hr) - eval_k(pmi, hr))
+                    }
+                } else {
+                    let hr = bih_pts_ref[3 * n_c + (i - 2 * n_c)];
+                    if j < n_c {
+                        eval_k(hr, bih_pts_ref[j])
+                    } else if j < 2 * n_c {
+                        let sj = j - n_c;
+                        eta[sj]
+                            * (eval_k(hr, bih_pts_ref[n_c + sj])
+                                - eval_k(hr, bih_pts_ref[2 * n_c + sj]))
+                    } else {
+                        eval_k(hr, bih_pts_ref[3 * n_c + (j - 2 * n_c)])
+                    }
+                };
+                if i == j {
+                    base + reg_red[i]
+                } else {
+                    base
+                }
+            };
+
+            let matvec = |u: &[f64]| -> Vec<f64> {
+                let mut w = vec![0.0; m_pts];
+                for s in 0..n_c {
+                    w[s] = u[s];
+                    let bs = eta[s] * u[n_c + s];
+                    w[n_c + s] = bs;
+                    w[2 * n_c + s] = -bs;
+                }
+                w[(3 * n_c)..(3 * n_c + n_h)].copy_from_slice(&u[(2 * n_c)..(2 * n_c + n_h)]);
+                let y_full = eval_bih_val_batch(
+                    &bvh_full,
+                    bih_pts_ref,
+                    &w,
+                    bih_pts_ref,
+                    eps2,
+                    tau,
+                    solver_bh_eps,
+                );
+                let mut y = vec![0.0; m_red];
+                for s in 0..n_c {
+                    y[s] = y_full[s] + reg_red[s] * u[s];
+                    y[n_c + s] =
+                        eta[s] * (y_full[n_c + s] - y_full[2 * n_c + s]) + reg_red[n_c + s] * u[n_c + s];
+                }
+                for r in 0..n_h {
+                    let hc = 2 * n_c + r;
+                    y[hc] = y_full[3 * n_c + r] + reg_red[hc] * u[hc];
+                }
+                y
+            };
+
+            let (u_sol, stats) = solve_biharmonic_saddle(
+                cfg.solver_mode,
+                &dof_pos,
+                &p_mat,
+                &rhs,
+                n_c,
+                kernel,
+                matvec,
+                hss_cfg,
+            );
+            self.solve_stats = stats;
             self.bih_coeffs = vec![0.0; m_pts + 4];
             for s in 0..n_c {
                 self.bih_coeffs[s] = u_sol[s];
@@ -434,13 +503,15 @@ impl DupinField {
                 self.bih_coeffs[3 * n_c + r] = u_sol[2 * n_c + r];
             }
             self.bih_coeffs[m_pts..(m_pts + 4)].copy_from_slice(&u_sol[m_red..(m_red + 4)]);
-            return;
+            return Some(bvh_full);
         }
 
         // Standard foot-quadric offset pins:
         //   x_i, x_i ± δ n_in, x_i ± u b + 0.5 k_perp u^2 n_in
         let max_curv_sites = if cfg.max_bih_sites > 0 {
             n_c.min((720isize - 3 * (n_c as isize)).div_euclid(2).max(16) as usize)
+        } else if cfg.solver_mode != BiharmonicSolverMode::SampleBased {
+            n_c
         } else {
             n_c.min(480)
         };
@@ -485,26 +556,56 @@ impl DupinField {
         regs.extend_from_slice(&hull_reg);
 
         let m = self.bih_pts.len();
-        let mut a = DenseMat::zeros(m + 4, m + 4);
-        let mut rhs = vec![0.0; m + 4];
-        for i in 0..m {
-            let pa = self.bih_pts[i];
-            for j in i..m {
-                let val = eval_k(pa, self.bih_pts[j]);
-                a.set(i, j, val);
-                a.set(j, i, val);
+        let adj_full: Vec<usize> = (0..m).collect();
+        let bvh_full = BvhTree::<1>::from_mesh_with_hasher(
+            &self.bih_pts,
+            &adj_full,
+            &arp::UnitCubeHasher,
+        );
+        let p_mat: Vec<[f64; 4]> = self
+            .bih_pts
+            .iter()
+            .map(|p| [1.0, p[0], p[1], p[2]])
+            .collect();
+
+        let bih_pts_ref = &self.bih_pts;
+        let kernel = |i: usize, j: usize| -> f64 {
+            let base = eval_k(bih_pts_ref[i], bih_pts_ref[j]);
+            if i == j {
+                base + regs[i]
+            } else {
+                base
             }
-            a.add_at(i, i, regs[i]);
-            a.set(i, m, 1.0);
-            a.set(m, i, 1.0);
-            for d in 0..3 {
-                a.set(i, m + 1 + d, pa[d]);
-                a.set(m + 1 + d, i, pa[d]);
+        };
+        let matvec = |u: &[f64]| -> Vec<f64> {
+            let mut y = eval_bih_val_batch(
+                &bvh_full,
+                bih_pts_ref,
+                u,
+                bih_pts_ref,
+                eps2,
+                tau,
+                solver_bh_eps,
+            );
+            for (yi, (&ri, &ui)) in y.iter_mut().zip(regs.iter().zip(u.iter())) {
+                *yi += ri * ui;
             }
-            rhs[i] = vals[i];
-        }
-        let lu = LuFactor::factor(&a);
-        self.bih_coeffs = lu.solve(&rhs);
+            y
+        };
+
+        let (sol, stats) = solve_biharmonic_saddle(
+            cfg.solver_mode,
+            bih_pts_ref,
+            &p_mat,
+            &vals,
+            n_c,
+            kernel,
+            matvec,
+            hss_cfg,
+        );
+        self.solve_stats = stats;
+        self.bih_coeffs = sol;
+        Some(bvh_full)
     }
 
     #[inline]

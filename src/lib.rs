@@ -5,6 +5,7 @@
 //! visualization — focusing here purely on **computing** the implicit coverage fields
 //! (no `asawa` mesh surgery, no streamlines; pair with `lipchitz` to extract isosurfaces).
 
+pub mod biharmonic_solver;
 pub mod clebsch;
 pub mod curve;
 pub mod dual_bundle;
@@ -17,6 +18,8 @@ pub mod plucker;
 pub mod probes;
 pub mod quadrature;
 pub mod seifert;
+
+pub use biharmonic_solver::{BiharmonicSolveStats, BiharmonicSolverMode};
 
 pub use clebsch::{ClebschHopfConfig, ClebschHopfField};
 pub use curve::CurveComponents;

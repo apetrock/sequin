@@ -321,6 +321,7 @@ fn relax_pretzel_to_stall() -> std::io::Result<KnotCurve> {
             enable_isotopy_guard: true,
             max_split_iters: 2,
             max_collapse_iters: 2,
+            ..GraphDynamicConfig::default()
         }),
         ..Default::default()
     };
