@@ -8,7 +8,8 @@ use arp::{BvhTree, Vec3};
 use calder::hss::HssConfig;
 use calder::kernel::{BvhPolicy, SourceHierarchy};
 use crate::biharmonic_solver::{
-    eval_bih_val_batch, solve_biharmonic_saddle, BiharmonicSolveStats, BiharmonicSolverMode,
+    eval_bih_val_batch, solve_biharmonic_saddle, BihMatvecCache, BiharmonicSolveStats,
+    BiharmonicSolverMode,
 };
 use crate::curve::CurveComponents;
 
@@ -334,7 +335,7 @@ impl DupinField {
         };
 
         let solver_bh_eps = if self.bh_eps > 0.0 {
-            self.bh_eps.clamp(0.08, 0.16)
+            self.bh_eps.clamp(0.07, 0.09)
         } else {
             0.0
         };
@@ -450,6 +451,16 @@ impl DupinField {
                 }
             };
 
+            let mv_cache = (cfg.solver_mode != BiharmonicSolverMode::SampleBased).then(|| {
+                BihMatvecCache::build(
+                    &bvh_full,
+                    bih_pts_ref,
+                    eps2,
+                    tau,
+                    solver_bh_eps,
+                    Some(n_c),
+                )
+            });
             let matvec = |u: &[f64]| -> Vec<f64> {
                 let mut w = vec![0.0; m_pts];
                 for s in 0..n_c {
@@ -459,15 +470,19 @@ impl DupinField {
                     w[2 * n_c + s] = -bs;
                 }
                 w[(3 * n_c)..(3 * n_c + n_h)].copy_from_slice(&u[(2 * n_c)..(2 * n_c + n_h)]);
-                let y_full = eval_bih_val_batch(
-                    &bvh_full,
-                    bih_pts_ref,
-                    &w,
-                    bih_pts_ref,
-                    eps2,
-                    tau,
-                    solver_bh_eps,
-                );
+                let y_full = if let Some(ref cache) = mv_cache {
+                    cache.matvec(&w)
+                } else {
+                    eval_bih_val_batch(
+                        &bvh_full,
+                        bih_pts_ref,
+                        &w,
+                        bih_pts_ref,
+                        eps2,
+                        tau,
+                        solver_bh_eps,
+                    )
+                };
                 let mut y = vec![0.0; m_red];
                 for s in 0..n_c {
                     y[s] = y_full[s] + reg_red[s] * u[s];
@@ -577,16 +592,23 @@ impl DupinField {
                 base
             }
         };
+        let mv_cache = (cfg.solver_mode != BiharmonicSolverMode::SampleBased).then(|| {
+            BihMatvecCache::build(&bvh_full, bih_pts_ref, eps2, tau, solver_bh_eps, None)
+        });
         let matvec = |u: &[f64]| -> Vec<f64> {
-            let mut y = eval_bih_val_batch(
-                &bvh_full,
-                bih_pts_ref,
-                u,
-                bih_pts_ref,
-                eps2,
-                tau,
-                solver_bh_eps,
-            );
+            let mut y = if let Some(ref cache) = mv_cache {
+                cache.matvec(u)
+            } else {
+                eval_bih_val_batch(
+                    &bvh_full,
+                    bih_pts_ref,
+                    u,
+                    bih_pts_ref,
+                    eps2,
+                    tau,
+                    solver_bh_eps,
+                )
+            };
             for (yi, (&ri, &ui)) in y.iter_mut().zip(regs.iter().zip(u.iter())) {
                 *yi += ri * ui;
             }

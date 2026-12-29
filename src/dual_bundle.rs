@@ -5,7 +5,8 @@ use arp::{BvhTree, Vec3};
 use calder::hss::HssConfig;
 use calder::kernel::{BvhPolicy, SourceHierarchy};
 use crate::biharmonic_solver::{
-    eval_bih_val_batch, solve_biharmonic_saddle, BiharmonicSolveStats, BiharmonicSolverMode,
+    eval_bih_val_batch, solve_biharmonic_saddle, BihMatvecCache, BiharmonicSolveStats,
+    BiharmonicSolverMode,
 };
 use crate::curve::CurveComponents;
 
@@ -239,7 +240,7 @@ fn solve_decoupled_biharmonic(
     let eps2 = (bih_eps * bih_eps).max(1e-8);
     let tau_eff = tension.max(0.0) / r_rms.max(1e-4);
     let solver_bh_eps = if bh_eps > 0.0 {
-        bh_eps.clamp(0.08, 0.16)
+        bh_eps.clamp(0.07, 0.09)
     } else {
         0.0
     };
@@ -345,6 +346,9 @@ fn solve_decoupled_biharmonic(
         }
     };
 
+    let mv_cache = (solver_mode != BiharmonicSolverMode::SampleBased).then(|| {
+        BihMatvecCache::build(&bvh, &pts, eps2, tau_eff, solver_bh_eps, Some(n_c))
+    });
     let matvec = |u: &[f64]| -> Vec<f64> {
         let mut w = vec![0.0; m_pts];
         for s in 0..n_c {
@@ -354,7 +358,11 @@ fn solve_decoupled_biharmonic(
             w[2 * n_c + s] = -bs;
         }
         w[(3 * n_c)..(3 * n_c + n_h)].copy_from_slice(&u[(2 * n_c)..(2 * n_c + n_h)]);
-        let y_full = eval_bih_val_batch(&bvh, &pts, &w, &pts, eps2, tau_eff, solver_bh_eps);
+        let y_full = if let Some(ref cache) = mv_cache {
+            cache.matvec(&w)
+        } else {
+            eval_bih_val_batch(&bvh, &pts, &w, &pts, eps2, tau_eff, solver_bh_eps)
+        };
         let mut y = vec![0.0; m_red];
         for s in 0..n_c {
             y[s] = y_full[s] + reg_red[s] * u[s];
